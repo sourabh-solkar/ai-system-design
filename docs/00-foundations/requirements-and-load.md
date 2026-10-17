@@ -109,15 +109,212 @@ flowchart LR
   Measure -->|hit| Keep[Keep_and_alert]
 ```
 
+## Why define SLOs? Who cares?
+
+**SLO (Service Level Objective)** = a production-measurable target over a time window, e.g. “99% of chat turns have TTFT ≤ 1.5s over 30 days.”
+
+We define SLOs because they resolve the conflict between **velocity** (ship features) and **stability** (stay reliable). Without them, product wants to push forever and ops wants to freeze forever. The SLO is the mathematical referee.
+
+### SLA vs SLO vs SLI
+
+| Term | What it is | Audience | If you miss it |
+| --- | --- | --- | --- |
+| **SLI** | The metric you measure (latency, error rate, uptime) | Engineering | Nothing by itself—just a number |
+| **SLO** | Internal target for that metric | Product + eng | Burn error budget; alerts; feature freeze |
+| **SLA** | **Contract** the company makes with **customers** | Legal / sales / customer | **Penalties**—credits, refunds, or other compensation |
+
+**SLA (Service Level Agreement)** is a formal promise to customers (often in a contract or enterprise terms). Example: “We guarantee 99.9% monthly uptime for Acme Support Agent.”
+
+If that SLA is **not met**, the company typically owes the customer:
+
+- **Monetary returns** — service credits, refunds, fee reductions
+- **Other remedies** — free months, contract extensions, escalation rights, sometimes the right to terminate
+
+```mermaid
+flowchart LR
+  SLI[SLI_measure] --> SLO[SLO_internal_tighter]
+  SLO --> SLA[SLA_customer_contract]
+  SLA -->|missed| Penalty[Credits_refunds_other_remedies]
+```
+
+**Design rule:** set internal **SLOs stricter than SLAs**. If the SLA is 99.9%, aim the SLO at something like 99.95% so you detect and fix burns **before** you owe customers money.
+
+Acme example:
+
+| Layer | Target |
+| --- | --- |
+| SLI | Fraction of minutes the chat API is up |
+| SLO (internal) | 99.95% monthly availability |
+| SLA (customer contract) | 99.9% → miss → service credits on the invoice |
+
+| Who | Why they care |
+| --- | --- |
+| **Product managers** | Know when the product is “reliable enough”; stop guessing if users are frustrated |
+| **SREs / DevOps** | Page only when user experience is actually threatened—fewer false 3 AM alarms |
+| **Developers** | Get an **error budget** to take controlled risk (ship, chaos test) while inside budget |
+| **Executives** | Avoid over-engineering (99.99% can cost ~10× more than 99.9%) and avoid burning customer SLAs / refunds |
+
+### Error budget (the ultimate “why”)
+
+If the SLO is **99.9%** available, the **error budget** is **0.1%** failure allowed in the window (~43 minutes downtime per 30-day month for a pure availability SLO).
+
+| Error budget state | Engineering priority |
+| --- | --- |
+| **Full / healthy** | Spend time on new features |
+| **Empty / burned** | Freeze feature work; fix reliability, bugs, tech debt until the SLO recovers |
+
+That rule automates the PM-vs-ops tug-of-war: data decides when to speed up or slow down.
+
+### NFRs → SLIs → SLOs
+
+During requirements you often say: “how much downtime is acceptable?” or “how much risk is tolerable?” That is exactly when abstract **NFRs** become concrete **SLOs**—with one nuance for security.
+
+```text
+NFR (abstract quality) → SLI (what you measure) → SLO (target ratio over time)
+```
+
+Example:
+
+- **NFR:** Checkout / chat must be resilient and fast under load  
+- **SLI:** Server response latency (or TTFT)  
+- **SLO:** 99% of requests resolve in ≤ 500ms (or TTFT ≤ 1.5s) over a trailing 7- or 30-day window  
+
+| Attribute | NFR | SLO |
+| --- | --- | --- |
+| Scope | Broad quality (security, maintainability, availability, cost…) | Production-facing reliability/performance thresholds |
+| Measurement | Can be subjective, structural, or one-time (e.g. “must be peer-reviewed”) | Continuous ratio: good events / total events |
+| Consequence | Fail a design gate or spec | Burn error budget → alerts, freeze, rollback |
+
+**All SLOs are NFRs; not all NFRs are SLOs.**
+
+#### Downtime / availability (classic SLO)
+
+| Step | Example |
+| --- | --- |
+| NFR | “System must be highly available” |
+| Quantify | 0.1% downtime acceptable per 30 days |
+| SLO | **99.9% availability** → ~43 min error budget / month |
+
+#### Security (trickier)
+
+Security is an NFR, but not everything becomes a traditional live SLO:
+
+| Kind | Examples | SLO? |
+| --- | --- | --- |
+| **Static constraints** | AES-256 at rest; GDPR; “no cross-tenant RAG” | **Pass/fail architecture rules**—you do **not** get a 0.1% budget to be non-compliant |
+| **Operational security** | “99% of critical patches deployed within 24h”; “95% of suspected malicious logins blocked within 2s” | **Can be SLOs**—measurable workflows over time |
+
+For agentic systems, treat **tenant isolation** and **AuthZ on tools** as static pass/fail; treat **guardrail block latency**, **patch SLAs**, and **injection red-team pass rate in CI** as measurable objectives.
+
+## What parameters do we check? (SLIs)
+
+To evaluate an SLO you measure **SLIs (Service Level Indicators)**—quantifiable production signals. Google SRE’s **Four Golden Signals** are the usual starting set:
+
+| Golden signal | What it measures | Agent example SLI |
+| --- | --- | --- |
+| **Latency** | Time to serve a request | TTFT; time to final answer; tool round-trip |
+| **Traffic** | Demand / load | Messages/sec; concurrent SSE; LLM calls/sec |
+| **Errors** | Failed or policy-failed requests | HTTP 5xx; tool failures; guardrail hard-fails; empty RAG when required |
+| **Saturation** | How “full” constrained resources are | Worker queue depth; LLM RPM/TPM headroom; DB pool; memory |
+
+Other useful agent SLIs (often tied to NFRs):
+
+| SLI | Typical SLO shape |
+| --- | --- |
+| Availability / success rate | 99.9% of turns complete without system error |
+| Cost per conversation | p50 or monthly budget burn ≤ X |
+| Groundedness / task success | Eval or online proxy ≥ threshold (quality NFR) |
+| HITL wait time | p95 approval wait ≤ N minutes (ops NFR) |
+
+## When in architecture do we start considering SLOs?
+
+SLOs are not “ops-only.” They shape architecture at **three stages**:
+
+```mermaid
+flowchart LR
+  Req[1_Requirements_and_design] --> CICD[2_CI_CD_and_canary]
+  CICD --> Prod[3_Production_error_budget]
+```
+
+| Stage | When | Action |
+| --- | --- | --- |
+| **1. Requirements & design** | Before code | Map critical user journeys (e.g. “ask order status”, “refund”); set acceptable ranges. **99.99% availability** → multi-region; **p95 TTFT 1.5s** → cache, model routing, timeout budgets |
+| **2. CI/CD & testing** | Build / canary / blue-green | Short-window checks: if error rate or latency spikes on canary → auto-rollback |
+| **3. Production** | Continuous | Aggregate SLIs over a rolling window (e.g. 30 days); track error-budget burn; alert and freeze when empty |
+
+**Start at the NFR / requirements phase.** That is when you decide what “acceptable” means. Whenever you turn a boundary into a **measurable ratio over time**, you have an SLO. Architecture (regions, queues, caches, HITL, multi-model) exists largely to **make those SLOs affordable**.
+
+## How NFRs impact architecture
+
+Functionality rarely breaks a system by itself. **Failing to architect for NFRs** is what causes production failure. NFRs come in two flavors: **defined** (explicit) and **potential** (implicit).
+
+### Defined (explicit) NFRs
+
+Defined NFRs are quality attributes you deliberately design for—usually with numbers (SLOs). Because you cannot maximize every NFR at once, they force **trade-offs** and structural choices.
+
+**Trade-off dilemma:** high security often adds latency; high availability needs replication, which can weaken strict consistency. Architecture is balancing those compromises on purpose.
+
+| Primary defined NFR | Architectural pressure | Typical components |
+| --- | --- | --- |
+| **Scalability / availability** | Scale parts independently; survive node/region loss | Microservices or modular services, message queues (Kafka), replicas, multi-AZ/region |
+| **Latency** | Cut hops and recompute | Redis/CDN caches, denormalization, edge, smaller models, prompt/RAG cache |
+| **Security / compliance** | Deep control of identity and data | API gateway + token validation, zero-trust/network policy, encryption/HSM or KMS, tenant isolation in RAG/tools |
+| **Cost** | Cap spend under load | Model routing, queues + shedding, budgets, caching |
+
+Acme agent examples:
+
+| Defined NFR / SLO | Architecture choice it forces |
+| --- | --- |
+| p95 TTFT ≤ 1.5s | Caching, fast path for FAQs, multi-model routing, latency budgets per hop |
+| 5,000 concurrent chats | Stateless API + shared session store; LB least-connections; SSE-aware timeouts |
+| 99.9% availability | Checkpoints, multi-AZ workers, LLM provider fallback |
+| Tenant isolation | `tenant_id` on every RAG filter and tool AuthZ—not “trust the prompt” |
+
+### Potential (implicit) NFRs
+
+Potential NFRs are **not always written in the PRD**, but the system dies without them—or future growth becomes impossible. Ignore them and you accumulate **architectural debt**.
+
+| Potential NFR | Why it shows up anyway | Architecture mandate |
+| --- | --- | --- |
+| **Modifiability / maintainability** | Business will pivot; tools and models change | Loose coupling, clean interfaces, hexagonal/ports-adapters so LLM/tools/DB can swap |
+| **Observability** | You cannot defend SLOs blind | Correlation IDs, structured logs, metrics, traces on every agent/tool/RAG hop |
+| **Deployability** | Must patch and roll back safely | Containers, IaC, automated canary; connection draining for SSE |
+| **Operability** | On-call must diagnose tool vs LLM vs RAG | Runbooks, clear ownership, bulkheads per dependency |
+
+```mermaid
+flowchart TB
+  FR[Functional_requirement] --> Code[Application_code]
+  Defined[Defined_NFR_or_SLO] --> Structure[Structural_patterns_scale_cache_security]
+  Potential[Potential_NFR] --> Hygiene[Loose_coupling_observability_CI_CD]
+  Structure --> Arch[System_architecture]
+  Hygiene --> Arch
+  Code --> Arch
+```
+
+### Architectural spectrum (mapping)
+
+| Requirement type | Example | Lands in |
+| --- | --- | --- |
+| **Functional** | “As a user, I can ask where my order is” | Application / agent tool code |
+| **Defined NFR / SLO** | “Must handle ~170 msg/s with p95 TTFT 1.5s” | Scale-out, queues, caches, model routing |
+| **Potential NFR** | “We will add a new MCP tool vendor next year” | Loose coupling, tool interface, allowlists |
+
+**Rule of thumb:** write defined NFRs as SLOs early; treat potential NFRs as **non-negotiable architectural hygiene** even if nobody put them on a slide.
+
 ## Where this sits
 
 ```mermaid
 flowchart TD
   Product[Product_goals] --> FR[Functional_requirements]
-  Product --> NFR[Non_functional_requirements]
-  NFR --> Load[Load_and_capacity_model]
+  Product --> NFR[Defined_NFRs]
+  Product --> Potential[Potential_NFRs]
+  NFR --> SLI[SLIs_what_we_measure]
+  SLI --> SLO[SLOs_and_error_budget]
+  SLO --> Load[Load_and_capacity_model]
   Load --> Sizing[Instance_and_queue_sizing]
   FR --> Design[Architecture_choices]
+  SLO --> Design
+  Potential --> Design
   Sizing --> Design
 ```
 
@@ -189,13 +386,25 @@ flowchart LR
 
 - [Caching](../01-edge-and-platform/caching.md) — cut token and RAG load
 - [Rate limiter](../01-edge-and-platform/rate-limiter.md) — protect yourself and providers
+- [Observability](../05-operations/observability.md) — measure SLIs in production
+- [Evals & quality](../05-operations/evals-and-quality.md) — quality NFRs that may not be classic SLOs
 - [Scaling](../05-operations/scaling-agentic-systems.md) — turn load model into scale-out
 - [Queues, failure & cost](../05-operations/queues-failure-cost.md) — backpressure and budgets
+- [Deployment](../05-operations/deployment.md) — canary/rollback when SLOs burn on rollout
+- [Agent security](../04-models-and-control/agent-security.md) — static security constraints vs operational security SLOs
 
 ## Production checklist
 
-- [ ] Written FRs and NFRs with numeric SLOs
+- [ ] Written FRs and defined NFRs; NFRs that are ratios-over-time turned into SLOs
+- [ ] Potential NFRs listed (observability, deployability, maintainability) even if not in the PRD
+- [ ] Major NFR trade-offs recorded (e.g. security vs latency; availability vs consistency)
+- [ ] Each critical SLO mapped to concrete architecture choices (cache, queues, multi-region, etc.)
+- [ ] SLIs defined (latency, traffic, errors, saturation + agent-specific)
+- [ ] Customer SLAs (if any) documented with penalties; internal SLOs set stricter than SLAs
+- [ ] Error budget and “feature freeze when empty” rule agreed with product
+- [ ] Static security/compliance rules separated from measurable security SLOs
 - [ ] Peak and average load model (msgs, LLM calls, tokens, tools)
 - [ ] Capacity mapped to workers, queues, DB, vector DB, provider limits
 - [ ] Cost envelope and kill-switches when over budget
 - [ ] Degradation plan when LLM or tools are unavailable
+- [ ] Canary/rollback wired to short-window SLI regressions
