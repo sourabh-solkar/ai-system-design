@@ -30,6 +30,8 @@ flowchart TB
 | Request size limits | Context window management |
 | Basic WAF / bot scoring | Guardrails, output filters |
 
+**Note:** An [ALB](load-balancer.md#can-alb-authenticate-and-rate-limit) can also do **Cognito/OIDC login** and **coarse rate limits via WAF**. That does not replace a gateway for machine JWT/API keys and per-tenant quotas—use ALB for L7 routing (+ optional user auth/WAF); use the gateway when API policy is the product.
+
 ## Worked example: Acme Support Agent
 
 Routes:

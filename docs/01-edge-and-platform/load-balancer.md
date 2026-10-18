@@ -105,7 +105,8 @@ AWS names two common managed balancers. The same idea exists everywhere as **Lay
 | Sticky sessions | Source-IP affinity | Cookie-based stickiness |
 | TLS | Can pass-through or terminate | Typically terminates HTTPS, re-encrypts optional |
 | Best for | Extreme scale, static IPs, non-HTTP, ultra-low latency, TCP proxy in front of something else | Web/API apps, path-based routing, microservices, SSE/HTTP APIs |
-| Not ideal alone for | Path-based API routing, WAF/auth at LB | Pure TCP protocols that are not HTTP |
+| Auth / rate limit | No (pass-through) | **Partial** — Cognito/OIDC auth; rate limits via **AWS WAF** (see below) |
+| Not ideal alone for | Path-based API routing, WAF/auth at LB | Pure TCP; rich API-key / per-tenant quotas (use API gateway) |
 
 ```mermaid
 flowchart TB
@@ -198,6 +199,81 @@ flowchart TD
 
 **Related AWS note:** there is also **CLB** (Classic Load Balancer, legacy) and **GWLB** (Gateway Load Balancer for appliances). Prefer NLB/ALB for new designs.
 
+### Can ALB authenticate and rate-limit?
+
+**Yes—with limits.** ALB is still a load balancer first; an [API gateway](api-gateway.md) is usually richer for agent APIs. But AWS ALB can do both at the edge:
+
+| Capability | How ALB does it | Good for | Weak for |
+| --- | --- | --- | --- |
+| **Authenticate** | Listener rule actions: **Amazon Cognito** or **OIDC** (login redirect, session cookie) | Browser / user login in front of apps | Machine APIs with raw **JWT/API keys** per request (prefer API Gateway / your gateway) |
+| **Rate limit** | Not a built-in “N req/min per API key” on ALB itself → attach **AWS WAF** rate-based rules (and other WAF rules) to the ALB | IP / general flood protection, bot-ish abuse | Fine-grained **per-user / per-tenant / per-route** quotas (API gateway or app) |
+
+```mermaid
+flowchart LR
+  User --> ALB
+  ALB --> Auth{Cognito_or_OIDC}
+  Auth -->|fail| Login[Login_redirect]
+  Auth -->|ok| WAF[AWS_WAF_rate_rules]
+  WAF -->|blocked| Deny[429_or_403]
+  WAF -->|ok| Targets[Agent_target_group]
+```
+
+**Acme guidance**
+
+- Human admin UI behind Cognito → ALB auth can be enough.  
+- Public agent API (`Bearer` JWT, 30 msg/min/user, per-tenant caps) → **API gateway** (or Envoy/Kong) for authZ + quotas; ALB (+ WAF) still fine for L7 routing and coarse IP rate limits.  
+- NLB does **not** authenticate or rate-limit HTTP meaningfully—no request visibility.
+
+| Need | Prefer |
+| --- | --- |
+| “Log in with Google/Cognito then hit the app” | ALB authenticate action |
+| JWT/API key on every `/v1/chat` call | API gateway |
+| Stop scrapers (1000 req/5 min/IP) | ALB + WAF rate rule |
+| 30 messages/min/user, $ budget/tenant | API gateway + [rate limiter](rate-limiter.md) design |
+
+### ALB vs Ingress Controller (related, not the same)
+
+A common mix-up: “ALB is also known as Ingress Controller.” **Almost—but not exactly.**
+
+| Term | What it is | Where it lives |
+| --- | --- | --- |
+| **ALB** | AWS managed **L7 load balancer** (cloud resource) | AWS account / VPC |
+| **Ingress** | Kubernetes API object: HTTP host/path **routes** → Services | Cluster config (`Ingress` YAML) |
+| **Ingress Controller** | Software that **watches Ingress objects** and programs a real LB/proxy | Runs in the cluster (or as a cloud controller) |
+
+So:
+
+- **ALB ≠ Ingress Controller**
+- In Kubernetes on AWS, the **AWS Load Balancer Controller** (historically called the ALB Ingress Controller) can **create/configure an ALB** from your Ingress (or Gateway API) rules.
+- Other Ingress Controllers do the same job with different backends: **NGINX Ingress**, **Traefik**, **Istio Gateway**, etc.—same “routes” idea, not necessarily an ALB.
+
+```mermaid
+flowchart LR
+  YAML[Ingress_or_Gateway_routes] --> Ctrl[Ingress_Controller]
+  Ctrl -->|provisions_or_configures| LB[ALB_or_NGINX_or_Envoy]
+  LB -->|"/v1/chat"| Svc[K8s_Service_pods]
+```
+
+**What is valid in the learning**
+
+1. **Works with routes** — yes. ALB, Ingress, and API gateways are all **L7 route-based**: host/path (and sometimes headers) decide the backend.  
+2. **Backends must be designed for that traffic** — yes. L7 expects backends that speak the protocol being routed (usually **HTTP/HTTPS** or gRPC). You shape services so the balancer can:
+   - terminate TLS and forward HTTP
+   - health-check an HTTP path (`/readyz`)
+   - send `/v1/chat` to the agent Service and `/v1/approvals` to HITL  
+   That is the “traffic conversion / contract” idea: **design HTTP services + clear routes**, not a raw TCP blob that ALB cannot understand.
+
+**What to avoid saying**
+
+- “ALB **is** an Ingress Controller” → say “ALB is an L7 LB; an Ingress Controller **may drive** an ALB in Kubernetes.”
+- Outside Kubernetes you still use ALB with listener rules—**no Ingress required**.
+
+| Environment | Typical setup |
+| --- | --- |
+| AWS without K8s | ALB listener rules → target groups |
+| EKS / K8s on AWS | Ingress / Gateway API → AWS LB Controller → ALB → Services → pods |
+| K8s elsewhere | Ingress → NGINX/Traefik/Envoy (no ALB) |
+
 ## Famous load balancers
 
 ### Cloud managed
@@ -244,7 +320,8 @@ flowchart TD
 | --- | --- |
 | AWS HTTP agent API + SSE | ALB (± API Gateway) |
 | AWS extreme connections / static IP | NLB in front |
-| Kubernetes | Cloud LB → Ingress (NGINX/Traefik/ALB controller) or Gateway API + Envoy |
+| Kubernetes on AWS | Ingress/Gateway API → AWS LB Controller → **ALB** (controller ≠ ALB) |
+| Kubernetes elsewhere | Ingress → NGINX/Traefik/Envoy |
 | Self-hosted VM fleet | HAProxy or NGINX |
 | Mesh / advanced L7 | Envoy |
 
